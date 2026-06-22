@@ -1,0 +1,11 @@
+(* Source files for the sml-elab library, in dependency order.
+
+   The positioned sml-mlast frontend (v2) is vendored byte-for-byte under
+   ../sml-mlast and pulled in first; elab builds on its Ast/Lexer/Parser. *)
+
+$(SML_LIB)/basis/basis.mlb
+
+../sml-mlast/sources.mlb
+
+elab.sig
+elab.sml
