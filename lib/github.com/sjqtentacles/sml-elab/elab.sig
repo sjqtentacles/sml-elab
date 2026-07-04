@@ -28,7 +28,9 @@ sig
 
   (* The type universe. Tuples (`TTuple`, arity >= 2) are kept distinct from
      records for readable printing; `unit` is `TCon ("unit", [])`. A record
-     `TRecord (fields, tail)` has its `fields` sorted by label; `tail = NONE`
+     `TRecord (fields, tail)` has its `fields` sorted by label -- all-digit
+     labels ordered numerically (by arbitrary-precision value, so oversized
+     labels never overflow) and ahead of alphabetic labels; `tail = NONE`
      is a closed record, while `tail = SOME (TVar r)` is an open/extensible
      record whose remaining fields are the row variable `r` (this is what makes
      `#lab` selectors and flexible record patterns principal). Type constructor

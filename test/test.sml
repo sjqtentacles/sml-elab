@@ -74,6 +74,22 @@ struct
       val () = checkTy "closed record pat"
                  ("fn {a=x, b=y} => (y, x)", "{a:'a, b:'b} -> 'b * 'a")
 
+      val () = section "Numeric record labels (ordering, overflow-proof)"
+      (* numeric labels sort numerically, not lexically (10 after 2) *)
+      val () = checkTy "numeric labels sort numerically"
+                 ("{1=true, 2=\"s\", 10=1}", "{1:bool, 2:string, 10:int}")
+      (* numeric labels sort before alphabetic labels *)
+      val () = checkTy "numeric labels before alphabetic"
+                 ("{a=true, 1=1}", "{1:int, a:bool}")
+      (* a huge numeric label exceeds 32-bit Int range: must not raise
+         Overflow (MLton) and must still order after a small numeric label. *)
+      val () = checkTy "huge numeric label does not overflow"
+                 ("{9999999999=true, 1=1}", "{1:int, 9999999999:bool}")
+      (* two huge numeric labels compare numerically, not lexically *)
+      val () = checkTy "two huge numeric labels order numerically"
+                 ("{9999999999=1, 10000000000=true}",
+                  "{9999999999:int, 10000000000:bool}")
+
       val () = section "let-polymorphism / generalization"
       val () = checkTy "let id used at two types"
                  ("let val id = fn x => x in (id 1, id true) end", "int * bool")

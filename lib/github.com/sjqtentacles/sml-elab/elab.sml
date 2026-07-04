@@ -31,11 +31,18 @@ struct
   (* ---- record-label ordering: integer labels numerically (and before
          alphabetic labels), everything else lexicographically ---- *)
   fun isNumLabel s = s <> "" andalso CharVector.all Char.isDigit s
+  (* Compare two all-digit labels by numeric value. Uses arbitrary-precision
+     IntInf so oversized labels can never overflow the (possibly 32-bit) default
+     `int` -- this is total and deterministic across MLton and Poly/ML. The
+     valOf-free `case` falls back to lexicographic order should a label somehow
+     not parse, so no unchecked `valOf` ever sits on the path. *)
+  fun numLabelCompare (a, b) =
+    case (IntInf.fromString a, IntInf.fromString b) of
+        (SOME x, SOME y) => IntInf.compare (x, y)
+      | _ => String.compare (a, b)
   fun labelLt (a, b) =
     case (isNumLabel a, isNumLabel b) of
-        (true, true) =>
-          (case Int.compare (valOf (Int.fromString a), valOf (Int.fromString b)) of
-               LESS => true | _ => false)
+        (true, true) => numLabelCompare (a, b) = LESS
       | (true, false) => true
       | (false, true) => false
       | (false, false) => String.compare (a, b) = LESS

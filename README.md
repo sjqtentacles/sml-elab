@@ -22,6 +22,11 @@ Errors (unbound identifier, type mismatch, occurs-check, arity, parse/lex) are
 **returned as diagnostics with source spans**, never raised, and elaboration
 recovers so one program surfaces all of its errors.
 
+Numeric record labels are ordered by their arbitrary-precision integer value
+(via `IntInf`), so record-field sorting is total and overflow-proof even for
+labels beyond the 32-bit `int` range — no unchecked conversion can crash or
+diverge between MLton and Poly/ML.
+
 ## API
 
 ```sml
@@ -163,16 +168,17 @@ examples/
   demo.sml       inference + program elaboration walkthrough
 test/
   harness.sml    shared assertion harness
-  test.sml       87 golden principal-type / diagnostic / position checks
+  test.sml       91 golden principal-type / diagnostic / position checks
   entry.sml / main.sml
 tools/polybuild  Poly/ML build wrapper
 ```
 
 ## Tests
 
-87 deterministic checks: golden principal-type vectors for identity/combinators,
+91 deterministic checks: golden principal-type vectors for identity/combinators,
 literals, tuples/lists/options, records and `#lab` selectors (closed, open and
-flexible), let-polymorphism, operators, conditionals/`case`/`fn`/`raise`/
+flexible, plus numeric-label ordering that stays overflow-proof past the 32-bit
+range), let-polymorphism, operators, conditionals/`case`/`fn`/`raise`/
 `handle`/`while`, type annotations and basis combinators; program-level
 elaboration of `val`/`fun`/`val rec`/mutual recursion/`datatype`/`type`/
 `exception`; diagnostics (type mismatch with exact span, unbound identifier and
