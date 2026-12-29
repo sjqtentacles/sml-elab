@@ -128,7 +128,8 @@ apply to records, not tuples. The value restriction is not enforced (there are
 no mutable/`ref` types in the universe, so generalisation stays sound).
 
 **Deferred.** Modules (`structure`/`signature`/`functor` are parsed but not
-elaborated), `open`, and real arithmetic in the elaborator itself (CI variant A).
+elaborated), `open` (after it, repeated variables in patterns are not reported,
+as they may be constructors), and real arithmetic in the elaborator itself (CI variant A).
 
 ## Build & test
 
@@ -171,14 +172,14 @@ examples/
   demo.sml       inference + program elaboration walkthrough
 test/
   harness.sml    shared assertion harness
-  test.sml       252 golden principal-type / diagnostic / position checks
+  test.sml       261 golden principal-type / diagnostic / position checks
   entry.sml / main.sml
 tools/polybuild  Poly/ML build wrapper
 ```
 
 ## Tests
 
-252 deterministic checks: golden principal-type vectors for identity/combinators,
+261 deterministic checks: golden principal-type vectors for identity/combinators,
 literals, tuples/lists/options, records and `#lab` selectors (closed, open and
 flexible, plus numeric-label ordering that stays overflow-proof past the 32-bit
 range), let-polymorphism, operators, conditionals/`case`/`fn`/`raise`/

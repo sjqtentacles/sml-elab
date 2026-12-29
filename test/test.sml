@@ -319,6 +319,23 @@ struct
                  ("<none>", typeAtStr ("val s = \"\\999\"", 0, 9)
                             handle e => "raised " ^ exnName e)
 
+      val () = section "Repeated names that may be constructors"
+      val abc = "structure S = struct datatype t = A | B end "
+      fun dups s = List.length (List.filter (String.isPrefix "duplicate" o #2)
+                                  (#diagnostics (Elab.elaborate s)))
+      val () = checkInt "after open, in a tuple" (0, dups (abc ^ "open S fun f (A, A) = 1 | f _ = 2"))
+      val () = checkInt "after open, curried" (0, dups (abc ^ "open S fun f A A = 1 | f _ _ = 2"))
+      val () = checkInt "after open, val" (0, dups (abc ^ "open S val (A, A) = (A, A)"))
+      val () = checkInt "after open, fn" (0, dups (abc ^ "open S val g = fn [A, A] => 1 | _ => 2"))
+      val () = checkInt "open in let"
+                 (0, dups (abc ^ "fun f x = let open S in case x of (A, A) => 1 | _ => 2 end"))
+      val () = checkInt "open in local"
+                 (0, dups (abc ^ "local open S in fun f A A = 1 | f _ _ = 2 end"))
+      val () = checkInt "a qualified name" (0, dups (abc ^ "fun f (S.A, S.A) = 1 | f _ = 2"))
+      val () = checkInt "the let ends the open"
+                 (1, dups (abc ^ "val a = let open S in 1 end fun f (x, x) = 1"))
+      val () = checkInt "no open" (1, dups (abc ^ "fun f (x, x) = 1"))
+
       val () = section "Annotation type variables are rigid"
       val () = checkProg "a parameter 'a is not an int"
                  ("fun f (x : 'a) = x + 1", ["'a -> int"], ["type variable 'a cannot be int"])

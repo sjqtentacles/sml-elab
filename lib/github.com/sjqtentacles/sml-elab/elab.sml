@@ -349,6 +349,7 @@ struct
       val collected = ref ([] : (span * ty) list)
       val tyEnv = ref baseTyEnv
       val tvMap = ref ([] : (string * ty) list)   (* annotation tyvar scope *)
+      val opened = ref false     (* is an `open` in effect? *)
       (* The variables of tvMap in use, with their source names. Such a variable
          stands for any type whatever, so it unifies with nothing but itself. *)
       val rigid = ref ([] : (int * string) list)
@@ -382,6 +383,14 @@ struct
       fun err sp msg = diags := (sp, msg) :: !diags
       fun distinct sp what names =
         List.app (fn x => err sp ("duplicate " ^ what ^ ": " ^ x)) (repeated names)
+      (* The names a pattern binds. A qualified name is never a variable, and
+         after an `open`, which is not elaborated, any other name may be a
+         constructor that this engine does not know: those may be repeated. *)
+      fun distinctVars sp what bs =
+        if !opened then ()
+        else distinct sp what
+               (List.filter (fn x => not (CharVector.exists (fn c => c = #".") x))
+                  (List.map #1 bs))
       fun checkLabel sp l =
         if badLabel l then err sp ("invalid record label: " ^ l) else ()
       fun checkLabels sp ls = (List.app (checkLabel sp) ls; distinct sp "record label" ls)
@@ -720,16 +729,16 @@ struct
                     in unify sp pt argT; unify sp (inferExp (bs @ env) be) resT end) arms;
                  TArrow (argT, resT) end
           | ELet (ds, body) =>
-              let val outerTys = !tyEnv
+              let val outerTys = !tyEnv and outerOpened = !opened
                   val (env', _) = inferDecs false env ds
                   val t = inferExp env' body
-              in tyEnv := outerTys; t end
+              in tyEnv := outerTys; opened := outerOpened; t end
 
       (* ===================== pattern inference ===================== *)
       (* a pattern that is not part of a larger one *)
       and inferWholePat env p =
         let val (t, bs) = inferPat env p
-        in distinct (patSpan p) "variable in pattern" (List.map #1 bs); (t, bs) end
+        in distinctVars (patSpan p) "variable in pattern" bs; (t, bs) end
 
       (* returns (type, variable bindings) *)
       and inferPat env p =
@@ -823,10 +832,10 @@ struct
                     else ()) own;
                 r
               end)
-          fun distinctVars tmp =
-            distinct (case tmp of [(p, _, _)] => patSpan p | _ => dsp)
-                     (case tmp of [_] => "variable in pattern" | _ => "binding")
-                     (List.concat (List.map (fn (_, _, bs) => List.map #1 bs) tmp))
+          fun distinctBinds tmp =
+            distinctVars (case tmp of [(p, _, _)] => patSpan p | _ => dsp)
+                         (case tmp of [_] => "variable in pattern" | _ => "binding")
+                         (List.concat (List.map #3 tmp))
           (* close a val declaration: generalise its bindings over env *)
           fun closeVal tmp =
             List.foldl (fn ((p, tp, bs), (env', recs)) =>
@@ -845,7 +854,7 @@ struct
                         val (tp, bs) = inferPat env p
                         val () = unify (expSpan e) tp te
                     in (p, tp, bs) end) binds
-                in distinctVars tmp; closeVal tmp end)
+                in distinctBinds tmp; closeVal tmp end)
             | DVal (tyvars, binds, true) => scope tyvars (fn () =>
                 (* val rec: bind names monomorphically, infer, then generalise *)
                 let
@@ -868,7 +877,7 @@ struct
                                  | _ => false
                   val tmp = List.map (fn (p, _) =>
                               let val (tp, bs) = recPat p in (p, tp, bs) end) binds
-                  val () = distinctVars tmp
+                  val () = distinctBinds tmp
                   val env1 = List.foldl (fn ((_, _, bs), env) => bs @ env) env tmp
                   val () = ListPair.app (fn ((_, e), (_, tp, _)) =>
                               (if isFn e then ()
@@ -885,8 +894,8 @@ struct
                       List.app (fn {pats, ret, body} =>
                           let val prs = List.map (inferPat env1) pats
                               val bs = List.concat (List.map #2 prs)
-                              val () = distinct (case pats of [p] => patSpan p | _ => dsp)
-                                         "variable in pattern" (List.map #1 bs)
+                              val () = distinctVars (case pats of [p] => patSpan p | _ => dsp)
+                                         "variable in pattern" bs
                               val tbody = inferExp (bs @ env1) body
                               val () = case ret of
                                            SOME aty => unify (expSpan body) tbody (convAnnot dsp aty)
@@ -953,7 +962,7 @@ struct
                   tyEnv := export (outerTys, innerTys, !tyEnv);
                   (export (env, envInner, envOut), recs)
                 end
-            | DOpen _ => (env, [])
+            | DOpen _ => (opened := true; (env, []))
             | DInfix _ => (env, [])
             | DInfixr _ => (env, [])
             | DNonfix _ => (env, [])
