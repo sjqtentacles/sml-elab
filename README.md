@@ -168,14 +168,14 @@ examples/
   demo.sml       inference + program elaboration walkthrough
 test/
   harness.sml    shared assertion harness
-  test.sml       91 golden principal-type / diagnostic / position checks
+  test.sml       168 golden principal-type / diagnostic / position checks
   entry.sml / main.sml
 tools/polybuild  Poly/ML build wrapper
 ```
 
 ## Tests
 
-91 deterministic checks: golden principal-type vectors for identity/combinators,
+168 deterministic checks: golden principal-type vectors for identity/combinators,
 literals, tuples/lists/options, records and `#lab` selectors (closed, open and
 flexible, plus numeric-label ordering that stays overflow-proof past the 32-bit
 range), let-polymorphism, operators, conditionals/`case`/`fn`/`raise`/
