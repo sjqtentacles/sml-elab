@@ -307,12 +307,12 @@ struct
 
       val () = section "Lexer faults are diagnostics"
       val () = checkProg "decimal escape out of range"
-                 ("val s = \"\\999\"", [], ["lex error: escape out of range"])
+                 ("val s = \"\\999\"", [], ["lex error: character code above 255"])
       val () = checkProg "decimal escape 256"
-                 ("val s = \"\\256\"", [], ["lex error: escape out of range"])
+                 ("val s = \"\\256\"", [], ["lex error: character code above 255"])
       val () = checkProg "decimal escape 255" ("val s = \"\\255\"", ["string"], [])
       val () = checkProg "control escape out of range"
-                 ("val s = \"\\^ \"", [], ["lex error: escape out of range"])
+                 ("val s = \"\\^ \"", [], ["lex error: bad control escape"])
       val () = checkString "typeOf returns NONE"
                  ("<none>", ty "\"\\999\"" handle e => "raised " ^ exnName e)
       val () = checkString "typeAt returns NONE"

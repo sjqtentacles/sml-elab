@@ -982,8 +982,6 @@ struct
     end
 
   (* ===================== public API ===================== *)
-  (* `Chr`: the vendored lexer raises it, not `Lex`, for an escape such as \999
-     that names no character. *)
   fun typeOf s =
     (let
        val eng = makeEngine ()
@@ -992,7 +990,7 @@ struct
      in
        if null (!(#diags eng)) then SOME (#zonk eng t) else NONE
      end)
-    handle Parser.Parse _ => NONE | Lexer.Lex _ => NONE | Chr => NONE
+    handle Parser.Parse _ => NONE | Lexer.Lex _ => NONE
 
   fun elaborate s =
     (let
@@ -1004,7 +1002,6 @@ struct
      end)
     handle Parser.Parse m => { types = [], diagnostics = [(Pos.zero, "parse error: " ^ m)] }
          | Lexer.Lex m => { types = [], diagnostics = [(Pos.zero, "lex error: " ^ m)] }
-         | Chr => { types = [], diagnostics = [(Pos.zero, "lex error: escape out of range")] }
 
   fun posLe (p1 : pos) (p2 : pos) =
     #line p1 < #line p2 orelse (#line p1 = #line p2 andalso #col p1 <= #col p2)
@@ -1034,5 +1031,5 @@ struct
                          if narrower (#1 x) (#1 best) then x else best)
                        first rest))
      end)
-    handle Parser.Parse _ => NONE | Lexer.Lex _ => NONE | Chr => NONE
+    handle Parser.Parse _ => NONE | Lexer.Lex _ => NONE
 end
