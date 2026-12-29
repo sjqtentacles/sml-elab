@@ -202,6 +202,139 @@ struct
                  ("int", typeAtStr ("val p = (true, 0)", 0, 15))
       val () = checkString "position misses everything"
                  ("<none>", typeAtStr ("val p = (true, 0)", 5, 0))
+
+      (* binding types, then the diagnostic messages *)
+      fun checkProg name (s, types, messages) =
+        ( checkStringList (name ^ ": types")
+            (types, topTys s handle e => ["raised " ^ exnName e])
+        ; checkStringList (name ^ ": diagnostics")
+            (messages, List.map #2 (diags s) handle e => ["raised " ^ exnName e]) )
+
+      val () = section "val ... and: the bindings are simultaneous"
+      val () = checkProg "and sees the outer binding"
+                 ("val x = 1 val x = true and y = x", ["int", "bool", "int"], [])
+      val () = checkProg "and does not see its sibling"
+                 ("val a = 1 and b = a", ["int", "'a"], ["unbound identifier: a"])
+      val () = checkProg "both siblings are generalised"
+                 ("val f = fn x => x and g = fn y => y val p = (f 1, g true, f true)",
+                  ["'a -> 'a", "'a -> 'a", "int * bool * bool"], [])
+
+      val () = section "val rec: annotated and layered binders"
+      val () = checkProg "typed binder"
+                 ("val rec f : int -> int = fn n => if n = 0 then 1 else n * f (n - 1)",
+                  ["int -> int"], [])
+      val () = checkProg "typed binder keeps its annotation"
+                 ("val rec f : int -> int = fn x => x val y = f true",
+                  ["int -> int", "int"], ["type mismatch: int vs bool"])
+      val () = checkProg "mutual recursion, one binder typed"
+                 ("val rec f : int -> bool = fn n => g n and g = fn n => f n",
+                  ["int -> bool", "int -> bool"], [])
+      val () = checkProg "as binder"
+                 ("val rec f as g = fn x => if x then g x else 0 val y = (f true, g true)",
+                  ["bool -> int", "int * int"], [])
+      val () = checkProg "wildcard binder" ("val rec _ = fn x => x + 1", ["int -> int"], [])
+      val () = checkProg "right-hand side is not a fn"
+                 ("val rec x = 1", ["int"], ["val rec needs a fn expression"])
+      val () = checkProg "annotated fn is still a fn"
+                 ("val rec f = (fn x => x) : int -> int", ["int -> int"], [])
+
+      val () = section "local: only the body escapes"
+      val () = checkProg "private value stays private"
+                 ("local val x = 1 in val y = x end val z = x",
+                  ["int", "'a"], ["unbound identifier: x"])
+      val () = checkProg "private value uncovers the outer one"
+                 ("val x = true local val x = 1 in val y = x end val z = x",
+                  ["bool", "int", "bool"], [])
+      val () = checkProg "nested local"
+                 ("local val a = 1 in local val b = a in val c = b end val d = c end val e = (c, d)",
+                  ["int", "int", "int * int"], [])
+      val () = checkProg "private type stays private"
+                 ("local type t = int in val x : t = 1 end val y : t = 2",
+                  ["int", "t"], ["unknown type constructor: t", "type mismatch: t vs int"])
+      val () = checkProg "body type escapes"
+                 ("local val x = 1 in type t = int end val y : t = 2", ["int"], [])
+
+      val () = section "Scope of annotation type variables"
+      val () = checkTy "same variable around an inner declaration"
+                 ("fn (x : 'a) => let val z = 0 in fn (y : 'a) => (x, y) end",
+                  "'a -> 'a -> 'a * 'a")
+      val () = checkTy "same variable around an inner fun"
+                 ("fn (x : 'a) => let fun f z = z in fn (y : 'a) => (f x, f y) end",
+                  "'a -> 'a -> 'a * 'a")
+      val () = checkTy "same variable inside the inner declaration"
+                 ("fn (x : 'a) => let val g = fn (y : 'a) => (x, y) in g end",
+                  "'a -> 'a -> 'a * 'a")
+      val () = checkTy "outer variable is not generalised inside"
+                 ("fn (x : 'a) => let val g = fn (y : 'a) => y in (g 1, g true) end", "<none>")
+      val () = checkTy "separate inner declarations have separate variables"
+                 ("let val f = fn (x : 'a) => x val g = fn (y : 'a) => y + 1 in (f true, g 1) end",
+                  "bool * int")
+      val () = checkProg "separate top-level declarations too"
+                 ("fun f (x : 'a) = x val g = fn (y : 'a) => y + 1 val p = f true",
+                  ["'a -> 'a", "int -> int", "bool"], [])
+
+      val () = section "Type declarations: meaning fixed where declared, scope"
+      val () = checkProg "synonym keeps the meaning it had"
+                 ("type t = int type u = t type t = bool val x : u = 1", ["int"], [])
+      val () = checkProg "type ... and is simultaneous"
+                 ("type t = int type t = bool and u = t val x : t * u = (true, 1)",
+                  ["bool * int"], [])
+      val () = checkProg "synonym with parameters"
+                 ("type ('a, 'b) p = 'b * 'a list val x : (int, bool) p = (true, [1])",
+                  ["bool * int list"], [])
+      val () = checkProg "synonym inside a synonym"
+                 ("type 'a p = 'a * 'a type ('a, 'b) q = 'b p * 'a val x : (int, bool) q = ((true, false), 1)",
+                  ["(bool * bool) * int"], [])
+      val () = checkProg "unbound variable in a synonym"
+                 ("type t = 'a list", [], ["unbound type variable 'a"])
+      val () = checkProg "withtype"
+                 ("datatype 'a t = N | C of 'a u withtype 'a u = 'a * 'a t val x = C (1, N)",
+                  ["int t"], [])
+      val () = checkProg "datatype inside let does not leak"
+                 ("datatype t = B val a = let datatype 'a t = A of 'a in 0 end val c : t = B",
+                  ["int", "t"], [])
+      val () = checkProg "synonym inside let does not leak"
+                 ("type t = bool val a = let type t = int in 1 : t end val c : t = true",
+                  ["int", "bool"], [])
+      val () = checkProg "two datatypes of one name are different types"
+                 ("datatype t = A val x = A datatype t = B val y = [x, B]",
+                  ["t", "t list"], ["type mismatch: t vs t"])
+      val () = checkProg "the newer datatype is usable"
+                 ("datatype t = A datatype t = B of t | C val y : t = B C", ["t"], [])
+      val () = checkProg "user list is not the built-in list"
+                 ("datatype 'a list = L of 'a val x : int list = [1]",
+                  ["int list"], ["type mismatch: int list vs int list"])
+
+      val () = section "Lexer faults are diagnostics"
+      val () = checkProg "decimal escape out of range"
+                 ("val s = \"\\999\"", [], ["lex error: escape out of range"])
+      val () = checkProg "decimal escape 256"
+                 ("val s = \"\\256\"", [], ["lex error: escape out of range"])
+      val () = checkProg "decimal escape 255" ("val s = \"\\255\"", ["string"], [])
+      val () = checkProg "control escape out of range"
+                 ("val s = \"\\^ \"", [], ["lex error: escape out of range"])
+      val () = checkString "typeOf returns NONE"
+                 ("<none>", ty "\"\\999\"" handle e => "raised " ^ exnName e)
+      val () = checkString "typeAt returns NONE"
+                 ("<none>", typeAtStr ("val s = \"\\999\"", 0, 9)
+                            handle e => "raised " ^ exnName e)
+
+      (* These used to run forever, so they come last. *)
+      val () = section "Termination"
+      val () = checkTy "open record joined with itself"
+                 ("fn r => if #a r then r else r", "{a:bool, ...} -> {a:bool, ...}")
+      val () = checkTy "open record compared with itself"
+                 ("fn r => (#a r, r = r)", "{a:'a, ...} -> 'a * bool")
+      val () = checkTy "open record listed twice"
+                 ("fn r => (#a r; [r, r])", "{a:'a, ...} -> {a:'a, ...} list")
+      val () = checkTy "two open records become one"
+                 ("fn r => fn s => (#a r + 1; #b s ^ \"\"; [r, s])",
+                  "{a:int, b:string, ...} -> {a:int, b:string, ...} -> {a:int, b:string, ...} list")
+      val () = checkProg "synonym that mentions itself"
+                 ("type t = t list val x : t = []",
+                  ["t list"], ["unknown type constructor: t"])
+      val () = checkProg "synonym of its own former meaning"
+                 ("type t = int type t = t list val x : t = [1]", ["int list"], [])
     in
       Harness.run ()
     end

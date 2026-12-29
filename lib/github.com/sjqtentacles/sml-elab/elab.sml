@@ -219,14 +219,35 @@ struct
     , ("Size", cM tEXN) ]
 
   (* ---- base type-constructor environment (name -> arity / synonym) ---- *)
-  type tycondef = { arity : int, syn : (tyvar list * Ast.ty) option }
+  (* `Named` is a type of its own under its internal name; `Synonym` is an
+     already converted body, with TVar ~1, TVar ~2, ... for its parameters. *)
+  datatype tydef = Named of string | Synonym of ty
+  type tycondef = { arity : int, def : tydef }
+  val paramVars = List.map (fn n => TVar n)
+  fun paramIds n = List.tabulate (n, fn i => ~(i + 1))
+
+  (* A user datatype is distinct from every other type, even one of the same
+     name, so its internal TCon name carries a serial number behind a NUL (which
+     no source identifier contains). `plain` removes it again for the outside. *)
+  fun stampName (name, n) = name ^ "\000" ^ Int.toString n
+  fun plainName name =
+    Substring.string (Substring.takel (fn c => c <> #"\000") (Substring.full name))
+  fun plain t =
+    case t of
+        TVar n => TVar n
+      | TCon (con, xs) => TCon (plainName con, List.map plain xs)
+      | TArrow (x, y) => TArrow (plain x, plain y)
+      | TTuple xs => TTuple (List.map plain xs)
+      | TRecord (fs, tail) =>
+          TRecord (List.map (fn (l, t) => (l, plain t)) fs, Option.map plain tail)
+  val showTy = tyToString o plain
   val baseTyEnv : (string * tycondef) list =
-    [ ("int", {arity=0, syn=NONE}), ("word", {arity=0, syn=NONE})
-    , ("real", {arity=0, syn=NONE}), ("char", {arity=0, syn=NONE})
-    , ("string", {arity=0, syn=NONE}), ("bool", {arity=0, syn=NONE})
-    , ("unit", {arity=0, syn=NONE}), ("exn", {arity=0, syn=NONE})
-    , ("order", {arity=0, syn=NONE})
-    , ("list", {arity=1, syn=NONE}), ("option", {arity=1, syn=NONE}) ]
+    [ ("int", {arity=0, def=Named "int"}), ("word", {arity=0, def=Named "word"})
+    , ("real", {arity=0, def=Named "real"}), ("char", {arity=0, def=Named "char"})
+    , ("string", {arity=0, def=Named "string"}), ("bool", {arity=0, def=Named "bool"})
+    , ("unit", {arity=0, def=Named "unit"}), ("exn", {arity=0, def=Named "exn"})
+    , ("order", {arity=0, def=Named "order"})
+    , ("list", {arity=1, def=Named "list"}), ("option", {arity=1, def=Named "option"}) ]
 
   (* ===================== the inference engine ===================== *)
   (* All mutable state is local to one engine; elaborate/typeOf/typeAt each
@@ -235,12 +256,15 @@ struct
     let
       val subst = ref ([] : (int * ty) list)
       val ctr = ref 0
+      val stamps = ref 0
       val diags = ref ([] : (span * string) list)
       val collected = ref ([] : (span * ty) list)
       val tyEnv = ref baseTyEnv
       val tvMap = ref ([] : (string * ty) list)   (* annotation tyvar scope *)
 
       fun fresh () = let val n = !ctr in ctr := n + 1; TVar n end
+      fun freshCon name =
+        let val n = !stamps in stamps := n + 1; stampName (name, n) end
 
       fun lookupS n = List.find (fn (m, _) => m = n) (!subst)
       fun resolve t =
@@ -293,18 +317,18 @@ struct
             | (TCon (c1, xs), TCon (c2, ys)) =>
                 if c1 = c2 andalso length xs = length ys
                 then ListPair.app (fn (x, y) => unify sp x y) (xs, ys)
-                else err sp ("type mismatch: " ^ tyToString t1
-                             ^ " vs " ^ tyToString t2)
+                else err sp ("type mismatch: " ^ showTy t1
+                             ^ " vs " ^ showTy t2)
             | (TArrow (x1, y1), TArrow (x2, y2)) =>
                 (unify sp x1 x2; unify sp y1 y2)
             | (TTuple xs, TTuple ys) =>
                 if length xs = length ys
                 then ListPair.app (fn (x, y) => unify sp x y) (xs, ys)
-                else err sp ("type mismatch: " ^ tyToString t1
-                             ^ " vs " ^ tyToString t2)
+                else err sp ("type mismatch: " ^ showTy t1
+                             ^ " vs " ^ showTy t2)
             | (TRecord r1, TRecord r2) => unifyRec sp r1 r2
-            | _ => err sp ("type mismatch: " ^ tyToString t1
-                           ^ " vs " ^ tyToString t2)
+            | _ => err sp ("type mismatch: " ^ showTy t1
+                           ^ " vs " ^ showTy t2)
         end
 
       and unifyRec sp (fs1, tl1) (fs2, tl2) =
@@ -320,12 +344,18 @@ struct
                                      | NONE => ()) f1
           val only1 = List.filter (fn (l, _) => not (hasL l f2)) f1
           val only2 = List.filter (fn (l, _) => not (hasL l f1)) f2
+          fun mismatch () =
+            err sp ("record field mismatch: " ^ showTy (TRecord (f1, t1))
+                    ^ " vs " ^ showTy (TRecord (f2, t2)))
+          fun sameRow (r1, r2) =
+            case (resolve r1, resolve r2) of
+                (TVar n, TVar m) => n = m
+              | _ => false
         in
           case (t1, t2) of
               (NONE, NONE) =>
                 if null only1 andalso null only2 then ()
-                else err sp ("record field mismatch: " ^ tyToString (TRecord (f1, NONE))
-                             ^ " vs " ^ tyToString (TRecord (f2, NONE)))
+                else mismatch ()
             | (NONE, SOME r2) =>
                 if null only2 then bindRow sp r2 (TRecord (only1, NONE))
                 else err sp "record is missing required fields"
@@ -333,10 +363,15 @@ struct
                 if null only1 then bindRow sp r1 (TRecord (only2, NONE))
                 else err sp "record is missing required fields"
             | (SOME r1, SOME r2) =>
-                let val r = fresh () in
-                  bindRow sp r1 (TRecord (only2, SOME r));
-                  bindRow sp r2 (TRecord (only1, SOME r))
-                end
+                if sameRow (r1, r2) then
+                  (* the same unknown fields on both sides: extending the row
+                     would extend both records and never bring them together *)
+                  if null only1 andalso null only2 then () else mismatch ()
+                else
+                  let val r = fresh () in
+                    bindRow sp r1 (TRecord (only2, SOME r));
+                    bindRow sp r2 (TRecord (only1, SOME r))
+                  end
         end
 
       (* ---- free type variables, generalisation, instantiation ---- *)
@@ -368,13 +403,20 @@ struct
                   TRecord (List.map (fn (l, t) => (l, go t)) fs, Option.map go tail)
         in go t end
 
-      fun generalize env t = Forall (diffInt (ftvTy t, ftvEnv env), resolve t)
+      (* `scoped` is the annotation-variable scope around the declaration: a 'a
+         that belongs to an enclosing declaration stays fixed in this one. *)
+      fun generalize scoped env t =
+        let
+          val outer = List.foldr (fn ((_, u), acc) => unionInt (ftvTy u, acc)) [] scoped
+        in
+          Forall (diffInt (diffInt (ftvTy t, ftvEnv env), outer), resolve t)
+        end
 
       (* fully resolve a type into the public, normalised representation *)
       fun zonk t =
         case resolve t of
             TVar n => TVar n
-          | TCon (con, xs) => TCon (con, List.map zonk xs)
+          | TCon (con, xs) => TCon (plainName con, List.map zonk xs)
           | TArrow (x, y) => TArrow (zonk x, zonk y)
           | TTuple xs => TTuple (List.map zonk xs)
           | TRecord (fs, tail) =>
@@ -390,6 +432,16 @@ struct
 
       (* ---- convert an AST type to our `ty` ---- *)
       fun lookupTyEnv name = List.find (fn (n, _) => n = name) (!tyEnv)
+      (* put the arguments of a synonym in place of its parameters *)
+      fun substParams targs t =
+        case t of
+            TVar n => if n < 0 then List.nth (targs, ~n - 1) else t
+          | TCon (con, xs) => TCon (con, List.map (substParams targs) xs)
+          | TArrow (x, y) => TArrow (substParams targs x, substParams targs y)
+          | TTuple xs => TTuple (List.map (substParams targs) xs)
+          | TRecord (fs, tail) =>
+              TRecord (List.map (fn (l, t) => (l, substParams targs t)) fs,
+                       Option.map (substParams targs) tail)
       fun convTy sp tvf aty =
         case aty of
             TyVar v => tvf v
@@ -401,27 +453,37 @@ struct
           | TyCon (args, name) =>
               let val targs = List.map (convTy sp tvf) args in
                 case lookupTyEnv name of
-                    SOME (_, {arity, syn = SOME (params, body)}) =>
-                      if length params = length targs then
-                        let val pm = ListPair.zip (params, targs)
-                            fun tvf2 v =
-                              case List.find (fn (p, _) => p = v) pm of
-                                  SOME (_, t) => t
-                                | NONE => (err sp ("unbound type variable " ^ v); fresh ())
-                        in convTy sp tvf2 body end
+                    SOME (_, {arity, def = Synonym body}) =>
+                      if arity = length targs then substParams targs body
                       else (err sp ("type constructor " ^ name ^ " arity mismatch");
                             TCon (name, targs))
-                  | SOME (_, {arity, syn = NONE}) =>
+                  | SOME (_, {arity, def = Named con}) =>
                       (if arity = length targs then ()
                        else err sp ("type constructor " ^ name ^ " arity mismatch");
-                       TCon (name, targs))
+                       TCon (con, targs))
                   | NONE =>
                       (err sp ("unknown type constructor: " ^ name);
                        TCon (name, targs))
               end
 
-      (* annotation conversion: tyvars are scoped to the enclosing binding via
-         tvMap (reset per top-level / let declaration). *)
+      (* the type variables a declaration binds, as TVar ~1, TVar ~2, ... *)
+      fun boundVar sp tyvars =
+        let val m = ListPair.zip (tyvars, paramVars (paramIds (length tyvars)))
+        in fn v => case List.find (fn (n, _) => n = v) m of
+                       SOME (_, t) => t
+                     | NONE => (err sp ("unbound type variable " ^ v); fresh ())
+        end
+
+      (* A synonym body means what it means here, at the declaration: convert it
+         before any of the names being declared are in scope. *)
+      fun convSynonyms sp binds =
+        List.map (fn (params, name, body) =>
+                    (name, { arity = length params,
+                             def = Synonym (convTy sp (boundVar sp params) body) }))
+          binds
+
+      (* annotation conversion: tyvars are scoped via tvMap to the outermost
+         declaration that has mentioned them so far (see inferDec). *)
       fun convAnnot sp aty =
         let
           fun tvf v =
@@ -525,8 +587,10 @@ struct
                     in unify sp pt argT; unify sp (inferExp (bs @ env) be) resT end) arms;
                  TArrow (argT, resT) end
           | ELet (ds, body) =>
-              let val (env', _) = inferDecs false env ds
-              in inferExp env' body end
+              let val outerTys = !tyEnv
+                  val (env', _) = inferDecs false env ds
+                  val t = inferExp env' body
+              in tyEnv := outerTys; t end
 
       (* ===================== pattern inference ===================== *)
       (* returns (type, variable bindings) *)
@@ -599,38 +663,56 @@ struct
             in (env2, r1 @ r2) end
 
       and inferDec top env d =
-        let val dsp = decSpan d in
-          tvMap := [];
+        let
+          val dsp = decSpan d
+          (* Annotation variables of the enclosing declarations stay visible and
+             fixed in here; those first mentioned in here end with it. *)
+          val scoped = !tvMap
+          (* close a val declaration: generalise its bindings over env *)
+          fun closeVal tmp =
+            List.foldl (fn ((p, tp, bs), (env', recs)) =>
+                (List.map (fn (x, ent) =>
+                    (x, Val (generalize scoped env (case ent of
+                        Val (Forall (_, t)) => t | Con (Forall (_, t)) => t)))) bs @ env',
+                 if top then recs @ [(patSpan p, zonk tp)] else recs))
+              (env, []) tmp
+          val result =
           case decNode d of
               DVal (_, binds, false) =>
-                List.foldl (fn ((p, e), (env, recs)) =>
+                (* the bindings are simultaneous: no expression sees them *)
+                closeVal (List.map (fn (p, e) =>
                     let val te = inferExp env e
                         val (tp, bs) = inferPat env p
                         val () = unify (expSpan e) tp te
-                        val bs' = List.map (fn (x, ent) =>
-                                    (x, Val (generalize env (case ent of
-                                        Val (Forall (_, t)) => t | Con (Forall (_, t)) => t)))) bs
-                        val recs' = if top then [(patSpan p, zonk tp)] else []
-                    in (bs' @ env, recs @ recs') end)
-                  (env, []) binds
+                    in (p, tp, bs) end) binds)
             | DVal (_, binds, true) =>
                 (* val rec: bind names monomorphically, infer, then generalise *)
                 let
-                  val tmp = List.map (fn (p, e) => (p, e, fresh ())) binds
-                  val env1 = List.foldl (fn ((p, _, a), env) =>
-                                case patNode p of
-                                    PVar x => (x, Val (Forall ([], a))) :: env
-                                  | _ => env) env tmp
-                  val () = List.app (fn (_, e, a) =>
-                              unify (expSpan e) a (inferExp env1 e)) tmp
-                  val (genEnv, recs) =
-                    List.foldl (fn ((p, _, a), (env, recs)) =>
-                        case patNode p of
-                            PVar x =>
-                              ((x, Val (generalize env (resolve a))) :: env,
-                               if top then recs @ [(patSpan p, zonk a)] else recs)
-                          | _ => (env, recs)) (env, []) tmp
-                in (genEnv, recs) end
+                  (* like inferPat, but a name is bound even if it is a
+                     constructor in env *)
+                  fun recPat p =
+                    case patNode p of
+                        PVar x => let val a = fresh ()
+                                  in (a, [(x, Val (Forall ([], a)))]) end
+                      | PTyped (p', aty) =>
+                          let val (t, bs) = recPat p'
+                          in unify (patSpan p) t (convAnnot (patSpan p) aty); (t, bs) end
+                      | PAs (x, p') =>
+                          let val (t, bs) = recPat p'
+                          in (t, (x, Val (Forall ([], t))) :: bs) end
+                      | _ => inferPat env p
+                  fun isFn e = case expNode e of
+                                   EFn _ => true
+                                 | ETyped (e', _) => isFn e'
+                                 | _ => false
+                  val tmp = List.map (fn (p, _) =>
+                              let val (tp, bs) = recPat p in (p, tp, bs) end) binds
+                  val env1 = List.foldl (fn ((_, _, bs), env) => bs @ env) env tmp
+                  val () = ListPair.app (fn ((_, e), (_, tp, _)) =>
+                              (if isFn e then ()
+                               else err (expSpan e) "val rec needs a fn expression";
+                               unify (expSpan e) tp (inferExp env1 e))) (binds, tmp)
+                in closeVal tmp end
             | DFun (_, funs) =>
                 let
                   val tmp = List.map (fn (nm, cls) => (nm, cls, fresh ())) funs
@@ -649,31 +731,26 @@ struct
                           in unify dsp a fnTy end) cls) tmp
                   val (genEnv, recs) =
                     List.foldl (fn ((nm, _, a), (env, recs)) =>
-                        ((nm, Val (generalize env (resolve a))) :: env,
+                        ((nm, Val (generalize scoped env (resolve a))) :: env,
                          if top then recs @ [(dsp, zonk a)] else recs)) (env, []) tmp
                 in (genEnv, recs) end
             | DType binds =>
-                (List.app (fn (params, name, body) =>
-                    tyEnv := (name, {arity = length params,
-                                     syn = SOME (params, body)}) :: !tyEnv) binds;
+                (tyEnv := List.rev (convSynonyms dsp binds) @ !tyEnv;
                  (env, []))
             | DDatatype (dbs, withs) =>
                 let
                   val () = List.app (fn {tyvars, name, cons = _} =>
-                              tyEnv := (name, {arity = length tyvars, syn = NONE}) :: !tyEnv) dbs
-                  val () = List.app (fn (params, name, body) =>
-                              tyEnv := (name, {arity = length params,
-                                               syn = SOME (params, body)}) :: !tyEnv) withs
+                              tyEnv := (name, {arity = length tyvars,
+                                               def = Named (freshCon name)}) :: !tyEnv) dbs
+                  val () = tyEnv := List.rev (convSynonyms dsp withs) @ !tyEnv
                   val consEntries = List.concat (List.map (fn {tyvars, name, cons} =>
                       let
-                        val qmap = List.tabulate (length tyvars,
-                                     fn i => (List.nth (tyvars, i), ~(i + 1)))
-                        val qids = List.map #2 qmap
-                        fun tvf v =
-                          case List.find (fn (n, _) => n = v) qmap of
-                              SOME (_, id) => TVar id
-                            | NONE => (err dsp ("unbound type variable " ^ v); fresh ())
-                        val resTy = TCon (name, List.map (fn (_, id) => TVar id) qmap)
+                        val qids = paramIds (length tyvars)
+                        val tvf = boundVar dsp tyvars
+                        val con = case lookupTyEnv name of
+                                      SOME (_, {def = Named con, ...}) => con
+                                    | _ => name
+                        val resTy = TCon (con, paramVars qids)
                       in
                         List.map (fn (con, tyopt) =>
                             case tyopt of
@@ -693,9 +770,19 @@ struct
                 in (entries @ env, []) end
             | DLocal (d1, d2) =>
                 (* declarations in d1 are visible in d2; only d2 escapes *)
-                let val (envInner, _) = inferDecs false env d1
-                    val (envOut, _) = inferDecs top envInner d2
-                in (envOut, []) end
+                let
+                  (* environments only grow at the front: move what `inner`
+                     gained on becoming `out` over to `outer` *)
+                  fun export (outer, inner, out) =
+                    List.take (out, length out - length inner) @ outer
+                  val outerTys = !tyEnv
+                  val (envInner, _) = inferDecs false env d1
+                  val innerTys = !tyEnv
+                  val (envOut, recs) = inferDecs top envInner d2
+                in
+                  tyEnv := export (outerTys, innerTys, !tyEnv);
+                  (export (env, envInner, envOut), recs)
+                end
             | DOpen _ => (env, [])
             | DInfix _ => (env, [])
             | DInfixr _ => (env, [])
@@ -703,7 +790,7 @@ struct
             | DStructure _ => (env, [])    (* modules deferred *)
             | DSignature _ => (env, [])
             | DFunctor _ => (env, [])
-        end
+        in tvMap := scoped; result end
 
       fun inferProgram prog = inferDecs true env0 prog
     in
@@ -715,6 +802,8 @@ struct
     end
 
   (* ===================== public API ===================== *)
+  (* `Chr`: the vendored lexer raises it, not `Lex`, for an escape such as \999
+     that names no character. *)
   fun typeOf s =
     (let
        val eng = makeEngine ()
@@ -723,7 +812,7 @@ struct
      in
        if null (!(#diags eng)) then SOME (#zonk eng t) else NONE
      end)
-    handle Parser.Parse _ => NONE | Lexer.Lex _ => NONE
+    handle Parser.Parse _ => NONE | Lexer.Lex _ => NONE | Chr => NONE
 
   fun elaborate s =
     (let
@@ -735,6 +824,7 @@ struct
      end)
     handle Parser.Parse m => { types = [], diagnostics = [(Pos.zero, "parse error: " ^ m)] }
          | Lexer.Lex m => { types = [], diagnostics = [(Pos.zero, "lex error: " ^ m)] }
+         | Chr => { types = [], diagnostics = [(Pos.zero, "lex error: escape out of range")] }
 
   fun posLe (p1 : pos) (p2 : pos) =
     #line p1 < #line p2 orelse (#line p1 = #line p2 andalso #col p1 <= #col p2)
@@ -759,5 +849,5 @@ struct
                          if spanWidth (#1 x) < spanWidth (#1 best) then x else best)
                        first rest))
      end)
-    handle Parser.Parse _ => NONE | Lexer.Lex _ => NONE
+    handle Parser.Parse _ => NONE | Lexer.Lex _ => NONE | Chr => NONE
 end
