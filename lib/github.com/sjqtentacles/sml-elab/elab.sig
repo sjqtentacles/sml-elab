@@ -14,6 +14,10 @@
    (`'a`, `'b`, ... in order of first appearance), so principal types are
    reproducible and BYTE-IDENTICAL across MLton and Poly/ML.
 
+   A type variable in an annotation stands for any type: it is scoped to the
+   outermost val/fun declaration that mentions it outside a nested one (or to
+   the whole expression, for `typeOf`), and using it at one type is an error.
+
    Errors (unbound identifier, type mismatch, occurs-check failure, arity
    mismatch, parse/lex errors) are RETURNED as diagnostics carrying source
    spans, never raised; elaboration recovers and continues so a single program

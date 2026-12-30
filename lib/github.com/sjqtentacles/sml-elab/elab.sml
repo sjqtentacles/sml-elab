@@ -70,7 +70,7 @@ struct
           | TCon (_, xs) => List.app collect xs
           | TArrow (a, b) => (collect a; collect b)
           | TTuple xs => List.app collect xs
-          | TRecord (fs, _) => List.app (fn (_, t) => collect t) fs
+          | TRecord r => List.app (fn (_, t) => collect t) (#1 (flat r))
       val () = collect t0
       val order = !seen
       fun nameOf n =
@@ -249,6 +249,94 @@ struct
     , ("order", {arity=0, def=Named "order"})
     , ("list", {arity=1, def=Named "list"}), ("option", {arity=1, def=Named "option"}) ]
 
+  (* ---- syntactic restrictions and annotation-variable scope ---- *)
+  (* each value that occurs more than once, listed once, in order *)
+  fun repeated xs =
+    let
+      fun go (_, _, []) = []
+        | go (seen, told, x :: rest) =
+            let fun isIn ys = List.exists (fn y => y = (x : string)) ys
+            in
+              if not (isIn seen) then go (x :: seen, told, rest)
+              else if isIn told then go (seen, told, rest)
+              else x :: go (seen, x :: told, rest)
+            end
+    in go ([], [], xs) end
+
+  (* A numeric label is a decimal numeral from 1 up without leading zeros. The
+     parser takes any integer literal; an identifier never looks like one. *)
+  fun badLabel l =
+    size l > 0
+    andalso (String.sub (l, 0) = #"0"
+             orelse (size l > 1 andalso String.sub (l, 0) = #"~"
+                     andalso Char.isDigit (String.sub (l, 1))))
+
+  (* The type variables in annotations of an expression or declaration, except
+     those inside a nested val or fun declaration: the "unguarded" ones of the
+     Definition, section 4.6. May list a variable twice. *)
+  fun tyVars aty =
+    case aty of
+        TyVar v => [v]
+      | TyCon (ts, _) => List.concat (List.map tyVars ts)
+      | TyTuple ts => List.concat (List.map tyVars ts)
+      | TyArrow (x, y) => tyVars x @ tyVars y
+      | TyRecord fs => List.concat (List.map (tyVars o #2) fs)
+  fun optTyVars t = case t of SOME aty => tyVars aty | NONE => []
+
+  fun patTyVars p =
+    case patNode p of
+        PTuple ps => List.concat (List.map patTyVars ps)
+      | PList ps => List.concat (List.map patTyVars ps)
+      | PRecord (fs, _) => List.concat (List.map (patTyVars o #2) fs)
+      | PCon (_, p) => patTyVars p
+      | PInfix (_, l, r) => patTyVars l @ patTyVars r
+      | PTyped (p, aty) => patTyVars p @ tyVars aty
+      | PAs (_, p) => patTyVars p
+      | _ => []
+
+  fun expTyVars e =
+    let
+      fun exps es = List.concat (List.map expTyVars es)
+      fun arms ms = List.concat (List.map (fn (p, e) => patTyVars p @ expTyVars e) ms)
+    in
+      case expNode e of
+          ETuple es => exps es
+        | EList es => exps es
+        | ESeq es => exps es
+        | ERecord fs => exps (List.map #2 fs)
+        | EApp (f, x) => exps [f, x]
+        | EInfix (_, l, r) => exps [l, r]
+        | ETyped (e, aty) => expTyVars e @ tyVars aty
+        | EAndalso (x, y) => exps [x, y]
+        | EOrelse (x, y) => exps [x, y]
+        | EHandle (e, ms) => expTyVars e @ arms ms
+        | ERaise e => expTyVars e
+        | EIf (x, y, z) => exps [x, y, z]
+        | EWhile (x, y) => exps [x, y]
+        | ECase (e, ms) => expTyVars e @ arms ms
+        | EFn ms => arms ms
+        | ELet (ds, e) => List.concat (List.map innerTyVars ds) @ expTyVars e
+        | _ => []
+    end
+  (* what a declaration inside an expression adds to that expression *)
+  and innerTyVars d =
+    case decNode d of
+        DException ebs => List.concat (List.map (optTyVars o #2) ebs)
+      | DLocal (d1, d2) => List.concat (List.map innerTyVars (d1 @ d2))
+      | _ => []
+
+  (* the type variables that a val or fun declaration itself mentions *)
+  fun decTyVars d =
+    case decNode d of
+        DVal (_, binds, _) =>
+          List.concat (List.map (fn (p, e) => patTyVars p @ expTyVars e) binds)
+      | DFun (_, funs) =>
+          List.concat (List.map (fn (_, cls) =>
+              List.concat (List.map (fn {pats, ret, body} =>
+                  List.concat (List.map patTyVars pats) @ optTyVars ret @ expTyVars body)
+                cls)) funs)
+      | _ => []
+
   (* ===================== the inference engine ===================== *)
   (* All mutable state is local to one engine; elaborate/typeOf/typeAt each
      build a fresh engine so calls are independent and pure to the caller. *)
@@ -261,6 +349,10 @@ struct
       val collected = ref ([] : (span * ty) list)
       val tyEnv = ref baseTyEnv
       val tvMap = ref ([] : (string * ty) list)   (* annotation tyvar scope *)
+      val opened = ref false     (* is an `open` in effect? *)
+      (* The variables of tvMap in use, with their source names. Such a variable
+         stands for any type whatever, so it unifies with nothing but itself. *)
+      val rigid = ref ([] : (int * string) list)
 
       fun fresh () = let val n = !ctr in ctr := n + 1; TVar n end
       fun freshCon name =
@@ -289,6 +381,21 @@ struct
               orelse (case tail of SOME t => occurs n t | NONE => false)
 
       fun err sp msg = diags := (sp, msg) :: !diags
+      fun distinct sp what names =
+        List.app (fn x => err sp ("duplicate " ^ what ^ ": " ^ x)) (repeated names)
+      (* The names a pattern binds. A qualified name is never a variable, and
+         after an `open`, which is not elaborated, any other name may be a
+         constructor that this engine does not know: those may be repeated. *)
+      fun distinctVars sp what bs =
+        if !opened then ()
+        else distinct sp what
+               (List.filter (fn x => not (CharVector.exists (fn c => c = #".") x))
+                  (List.map #1 bs))
+      fun checkLabel sp l =
+        if badLabel l then err sp ("invalid record label: " ^ l) else ()
+      fun checkLabels sp ls = (List.app (checkLabel sp) ls; distinct sp "record label" ls)
+      fun rigidName n =
+        Option.map #2 (List.find (fn (m, _) => m = n) (!rigid))
 
       (* flatten a record's tail so we work with (fields, NONE | SOME (TVar r)) *)
       fun flatten (fs, NONE) = (fs, NONE)
@@ -307,13 +414,16 @@ struct
       and unify sp t1 t2 =
         let val t1 = resolve t1 and t2 = resolve t2 in
           case (t1, t2) of
-              (TVar n, TVar m) => if n = m then () else bindV n t2
-            | (TVar n, _) =>
-                if occurs n t2 then err sp "circular type (occurs check)"
-                else bindV n t2
-            | (_, TVar n) =>
-                if occurs n t1 then err sp "circular type (occurs check)"
-                else bindV n t1
+              (TVar n, TVar m) =>
+                if n = m then ()
+                else
+                  (case (rigidName n, rigidName m) of
+                       (NONE, _) => bindV n t2
+                     | (_, NONE) => bindV m t1
+                     | (SOME v, SOME w) =>
+                         err sp ("type variable " ^ v ^ " cannot be " ^ w))
+            | (TVar n, _) => bindTy sp n t2
+            | (_, TVar n) => bindTy sp n t1
             | (TCon (c1, xs), TCon (c2, ys)) =>
                 if c1 = c2 andalso length xs = length ys
                 then ListPair.app (fn (x, y) => unify sp x y) (xs, ys)
@@ -330,6 +440,12 @@ struct
             | _ => err sp ("type mismatch: " ^ showTy t1
                            ^ " vs " ^ showTy t2)
         end
+
+      and bindTy sp n t =
+        case rigidName n of
+            SOME v => err sp ("type variable " ^ v ^ " cannot be " ^ showTy t)
+          | NONE => if occurs n t then err sp "circular type (occurs check)"
+                    else bindV n t
 
       and unifyRec sp (fs1, tl1) (fs2, tl2) =
         let
@@ -449,7 +565,8 @@ struct
               (case ts of [] => tUNIT | _ => TTuple (List.map (convTy sp tvf) ts))
           | TyArrow (x, y) => TArrow (convTy sp tvf x, convTy sp tvf y)
           | TyRecord fs =>
-              TRecord (insSortFields (List.map (fn (l, t) => (l, convTy sp tvf t)) fs), NONE)
+              (checkLabels sp (List.map #1 fs);
+               TRecord (insSortFields (List.map (fn (l, t) => (l, convTy sp tvf t)) fs), NONE))
           | TyCon (args, name) =>
               let val targs = List.map (convTy sp tvf) args in
                 case lookupTyEnv name of
@@ -469,6 +586,7 @@ struct
       (* the type variables a declaration binds, as TVar ~1, TVar ~2, ... *)
       fun boundVar sp tyvars =
         let val m = ListPair.zip (tyvars, paramVars (paramIds (length tyvars)))
+            val () = distinct sp "type variable" tyvars
         in fn v => case List.find (fn (n, _) => n = v) m of
                        SOME (_, t) => t
                      | NONE => (err sp ("unbound type variable " ^ v); fresh ())
@@ -482,15 +600,37 @@ struct
                              def = Synonym (convTy sp (boundVar sp params) body) }))
           binds
 
-      (* annotation conversion: tyvars are scoped via tvMap to the outermost
-         declaration that has mentioned them so far (see inferDec). *)
+      (* Annotation variables belong to the outermost val or fun declaration (or
+         whole expression, for typeOf) that mentions them outside a nested one;
+         `withTyVars` puts those in tvMap before anything inside is converted. *)
       fun convAnnot sp aty =
         let
           fun tvf v =
             case List.find (fn (n, _) => n = v) (!tvMap) of
                 SOME (_, t) => t
-              | NONE => let val t = fresh () in tvMap := (v, t) :: !tvMap; t end
+              | NONE => (err sp ("unbound type variable " ^ v); fresh ())
         in convTy sp tvf aty end
+
+      (* Run `f` with the variables of `explicit` (a binder list) and those of
+         `mentioned` that are not in scope yet as new rigid variables. `f` gets
+         their ids. After it a variable that could not be generalised is an
+         ordinary one, so that its error is reported only once. *)
+      fun withTyVars sp (explicit, mentioned) f =
+        let
+          val scoped = !tvMap and rigid0 = !rigid
+          fun inScope v = List.exists (fn (n, _) => n = v) (!tvMap)
+          fun add v =
+            case fresh () of
+                t as TVar n => (tvMap := (v, t) :: !tvMap; rigid := (n, v) :: !rigid; [(n, v)])
+              | _ => []
+          val () = distinct sp "type variable" explicit
+          val () = List.app (fn v => if inScope v
+                                     then err sp ("type variable " ^ v ^ " is already bound")
+                                     else ()) explicit
+          val own = List.concat (List.map add explicit)
+                    @ List.concat (List.map (fn v => if inScope v then [] else add v) mentioned)
+          val r = f own
+        in tvMap := scoped; rigid := rigid0; r end
 
       (* ---- literals ---- *)
       fun litTy (LInt _) = tINT
@@ -523,10 +663,12 @@ struct
               let val a = fresh ()
               in List.app (fn e => unify sp a (inferExp env e)) es; tList a end
           | ERecord fs =>
-              TRecord (insSortFields
-                         (List.map (fn (l, e) => (l, inferExp env e)) fs), NONE)
+              (checkLabels sp (List.map #1 fs);
+               TRecord (insSortFields
+                          (List.map (fn (l, e) => (l, inferExp env e)) fs), NONE))
           | ESelector lab =>
-              let val fld = fresh () and row = fresh ()
+              let val () = checkLabel sp lab
+                  val fld = fresh () and row = fresh ()
               in TArrow (TRecord ([(lab, fld)], SOME row), fld) end
           | ESeq es =>
               (case es of
@@ -570,29 +712,34 @@ struct
           | EHandle (e, arms) =>
               let val t = inferExp env e
               in List.app (fn (p, he) =>
-                    let val (pt, bs) = inferPat env p
+                    let val (pt, bs) = inferWholePat env p
                     in unify sp pt tEXN; unify sp (inferExp (bs @ env) he) t end) arms;
                  t end
           | ECase (scrut, arms) =>
               let val ts = inferExp env scrut
                   val res = fresh ()
               in List.app (fn (p, be) =>
-                    let val (pt, bs) = inferPat env p
+                    let val (pt, bs) = inferWholePat env p
                     in unify sp pt ts; unify sp (inferExp (bs @ env) be) res end) arms;
                  res end
           | EFn arms =>
               let val argT = fresh () and resT = fresh ()
               in List.app (fn (p, be) =>
-                    let val (pt, bs) = inferPat env p
+                    let val (pt, bs) = inferWholePat env p
                     in unify sp pt argT; unify sp (inferExp (bs @ env) be) resT end) arms;
                  TArrow (argT, resT) end
           | ELet (ds, body) =>
-              let val outerTys = !tyEnv
+              let val outerTys = !tyEnv and outerOpened = !opened
                   val (env', _) = inferDecs false env ds
                   val t = inferExp env' body
-              in tyEnv := outerTys; t end
+              in tyEnv := outerTys; opened := outerOpened; t end
 
       (* ===================== pattern inference ===================== *)
+      (* a pattern that is not part of a larger one *)
+      and inferWholePat env p =
+        let val (t, bs) = inferPat env p
+        in distinctVars (patSpan p) "variable in pattern" bs; (t, bs) end
+
       (* returns (type, variable bindings) *)
       and inferPat env p =
         let val sp = patSpan p in
@@ -609,7 +756,11 @@ struct
                             | _ => (t, [])
                        end
                    | _ => let val tA = fresh () in (tA, [(x, Val (Forall ([], tA)))]) end)
-            | PLit l => (litTy l, [])
+            | PLit l =>
+                (case l of
+                     LReal _ => err sp "real literal in pattern"
+                   | _ => ();
+                 (litTy l, []))
             | PTuple [] => (tUNIT, [])
             | PTuple ps =>
                 let val prs = List.map (inferPat env) ps
@@ -620,7 +771,8 @@ struct
                 in List.app (fn (t, _) => unify sp a t) prs;
                    (tList a, List.concat (List.map #2 prs)) end
             | PRecord (fs, flex) =>
-                let val prs = List.map (fn (l, p) =>
+                let val () = checkLabels sp (List.map #1 fs)
+                    val prs = List.map (fn (l, p) =>
                                  let val (t, bs) = inferPat env p in ((l, t), bs) end) fs
                     val tail = if flex then SOME (fresh ()) else NONE
                 in (TRecord (insSortFields (List.map #1 prs), tail),
@@ -665,9 +817,25 @@ struct
       and inferDec top env d =
         let
           val dsp = decSpan d
-          (* Annotation variables of the enclosing declarations stay visible and
-             fixed in here; those first mentioned in here end with it. *)
+          (* the enclosing declarations' annotation variables: fixed in here *)
           val scoped = !tvMap
+          (* the declaration's own ones have to be general once it is closed *)
+          fun scope explicit f =
+            withTyVars dsp (explicit, decTyVars d) (fn own =>
+              let
+                val r = f ()
+                val held = if null own then [] else ftvEnv env
+              in
+                List.app (fn (n, v) =>
+                    if memInt n held
+                    then err dsp ("type variable " ^ v ^ " cannot be generalised here")
+                    else ()) own;
+                r
+              end)
+          fun distinctBinds tmp =
+            distinctVars (case tmp of [(p, _, _)] => patSpan p | _ => dsp)
+                         (case tmp of [_] => "variable in pattern" | _ => "binding")
+                         (List.concat (List.map #3 tmp))
           (* close a val declaration: generalise its bindings over env *)
           fun closeVal tmp =
             List.foldl (fn ((p, tp, bs), (env', recs)) =>
@@ -676,16 +844,18 @@ struct
                         Val (Forall (_, t)) => t | Con (Forall (_, t)) => t)))) bs @ env',
                  if top then recs @ [(patSpan p, zonk tp)] else recs))
               (env, []) tmp
-          val result =
+        in
           case decNode d of
-              DVal (_, binds, false) =>
+              DVal (tyvars, binds, false) => scope tyvars (fn () =>
                 (* the bindings are simultaneous: no expression sees them *)
-                closeVal (List.map (fn (p, e) =>
+                let
+                  val tmp = List.map (fn (p, e) =>
                     let val te = inferExp env e
                         val (tp, bs) = inferPat env p
                         val () = unify (expSpan e) tp te
-                    in (p, tp, bs) end) binds)
-            | DVal (_, binds, true) =>
+                    in (p, tp, bs) end) binds
+                in distinctBinds tmp; closeVal tmp end)
+            | DVal (tyvars, binds, true) => scope tyvars (fn () =>
                 (* val rec: bind names monomorphically, infer, then generalise *)
                 let
                   (* like inferPat, but a name is bound even if it is a
@@ -707,14 +877,16 @@ struct
                                  | _ => false
                   val tmp = List.map (fn (p, _) =>
                               let val (tp, bs) = recPat p in (p, tp, bs) end) binds
+                  val () = distinctBinds tmp
                   val env1 = List.foldl (fn ((_, _, bs), env) => bs @ env) env tmp
                   val () = ListPair.app (fn ((_, e), (_, tp, _)) =>
                               (if isFn e then ()
                                else err (expSpan e) "val rec needs a fn expression";
                                unify (expSpan e) tp (inferExp env1 e))) (binds, tmp)
-                in closeVal tmp end
-            | DFun (_, funs) =>
+                in closeVal tmp end)
+            | DFun (tyvars, funs) => scope tyvars (fn () =>
                 let
+                  val () = distinct dsp "binding" (List.map #1 funs)
                   val tmp = List.map (fn (nm, cls) => (nm, cls, fresh ())) funs
                   val env1 = List.foldl (fn ((nm, _, a), env) =>
                                 (nm, Val (Forall ([], a))) :: env) env tmp
@@ -722,6 +894,8 @@ struct
                       List.app (fn {pats, ret, body} =>
                           let val prs = List.map (inferPat env1) pats
                               val bs = List.concat (List.map #2 prs)
+                              val () = distinctVars (case pats of [p] => patSpan p | _ => dsp)
+                                         "variable in pattern" bs
                               val tbody = inferExp (bs @ env1) body
                               val () = case ret of
                                            SOME aty => unify (expSpan body) tbody (convAnnot dsp aty)
@@ -733,12 +907,16 @@ struct
                     List.foldl (fn ((nm, _, a), (env, recs)) =>
                         ((nm, Val (generalize scoped env (resolve a))) :: env,
                          if top then recs @ [(dsp, zonk a)] else recs)) (env, []) tmp
-                in (genEnv, recs) end
+                in (genEnv, recs) end)
             | DType binds =>
-                (tyEnv := List.rev (convSynonyms dsp binds) @ !tyEnv;
+                (distinct dsp "type" (List.map #2 binds);
+                 tyEnv := List.rev (convSynonyms dsp binds) @ !tyEnv;
                  (env, []))
             | DDatatype (dbs, withs) =>
                 let
+                  val () = distinct dsp "type" (List.map #name dbs @ List.map #2 withs)
+                  val () = distinct dsp "constructor"
+                             (List.concat (List.map (List.map #1 o #cons) dbs))
                   val () = List.app (fn {tyvars, name, cons = _} =>
                               tyEnv := (name, {arity = length tyvars,
                                                def = Named (freshCon name)}) :: !tyEnv) dbs
@@ -762,6 +940,7 @@ struct
                 in (consEntries @ env, []) end
             | DException ebs =>
                 let
+                  val () = distinct dsp "exception" (List.map #1 ebs)
                   val entries = List.map (fn (con, tyopt) =>
                       case tyopt of
                           NONE => (con, Con (mono tEXN))
@@ -783,18 +962,19 @@ struct
                   tyEnv := export (outerTys, innerTys, !tyEnv);
                   (export (env, envInner, envOut), recs)
                 end
-            | DOpen _ => (env, [])
+            | DOpen _ => (opened := true; (env, []))
             | DInfix _ => (env, [])
             | DInfixr _ => (env, [])
             | DNonfix _ => (env, [])
             | DStructure _ => (env, [])    (* modules deferred *)
             | DSignature _ => (env, [])
             | DFunctor _ => (env, [])
-        in tvMap := scoped; result end
+        end
 
       fun inferProgram prog = inferDecs true env0 prog
     in
-      { inferExp = fn e => inferExp env0 e,
+      { inferExp = fn e => withTyVars (expSpan e) ([], expTyVars e)
+                             (fn _ => inferExp env0 e),
         inferProgram = inferProgram,
         zonk = zonk,
         diags = diags,
@@ -802,8 +982,6 @@ struct
     end
 
   (* ===================== public API ===================== *)
-  (* `Chr`: the vendored lexer raises it, not `Lex`, for an escape such as \999
-     that names no character. *)
   fun typeOf s =
     (let
        val eng = makeEngine ()
@@ -812,7 +990,7 @@ struct
      in
        if null (!(#diags eng)) then SOME (#zonk eng t) else NONE
      end)
-    handle Parser.Parse _ => NONE | Lexer.Lex _ => NONE | Chr => NONE
+    handle Parser.Parse _ => NONE | Lexer.Lex _ => NONE
 
   fun elaborate s =
     (let
@@ -824,15 +1002,19 @@ struct
      end)
     handle Parser.Parse m => { types = [], diagnostics = [(Pos.zero, "parse error: " ^ m)] }
          | Lexer.Lex m => { types = [], diagnostics = [(Pos.zero, "lex error: " ^ m)] }
-         | Chr => { types = [], diagnostics = [(Pos.zero, "lex error: escape out of range")] }
 
   fun posLe (p1 : pos) (p2 : pos) =
     #line p1 < #line p2 orelse (#line p1 = #line p2 andalso #col p1 <= #col p2)
   fun posLt (p1 : pos) (p2 : pos) =
     #line p1 < #line p2 orelse (#line p1 = #line p2 andalso #col p1 < #col p2)
   fun spanContains ({lo, hi} : span) (p : pos) = posLe lo p andalso posLt p hi
-  fun spanWidth ({lo, hi} : span) =
-    (#line hi - #line lo) * 1000000 + (#col hi - #col lo)
+  (* spans that contain the same position are nested, so this finds the inner *)
+  fun narrower ({lo, hi} : span) ({lo = lo', hi = hi'} : span) =
+    let val lines = #line hi - #line lo and lines' = #line hi' - #line lo'
+    in
+      lines < lines'
+      orelse (lines = lines' andalso #col hi - #col lo < #col hi' - #col lo')
+    end
 
   fun typeAt s p =
     (let
@@ -846,8 +1028,8 @@ struct
            [] => NONE
          | first :: rest =>
              SOME (#2 (List.foldl (fn (x, best) =>
-                         if spanWidth (#1 x) < spanWidth (#1 best) then x else best)
+                         if narrower (#1 x) (#1 best) then x else best)
                        first rest))
      end)
-    handle Parser.Parse _ => NONE | Lexer.Lex _ => NONE | Chr => NONE
+    handle Parser.Parse _ => NONE | Lexer.Lex _ => NONE
 end

@@ -267,11 +267,11 @@ struct
       val () = checkTy "outer variable is not generalised inside"
                  ("fn (x : 'a) => let val g = fn (y : 'a) => y in (g 1, g true) end", "<none>")
       val () = checkTy "separate inner declarations have separate variables"
-                 ("let val f = fn (x : 'a) => x val g = fn (y : 'a) => y + 1 in (f true, g 1) end",
-                  "bool * int")
+                 ("let val f = fn (x : 'a) => x val g = fn (y : 'a) => [y] in (f true, g 1) end",
+                  "bool * int list")
       val () = checkProg "separate top-level declarations too"
-                 ("fun f (x : 'a) = x val g = fn (y : 'a) => y + 1 val p = f true",
-                  ["'a -> 'a", "int -> int", "bool"], [])
+                 ("fun f (x : 'a) = x val g = fn (y : 'a) => [y] val p = f true",
+                  ["'a -> 'a", "'a -> 'a list", "bool"], [])
 
       val () = section "Type declarations: meaning fixed where declared, scope"
       val () = checkProg "synonym keeps the meaning it had"
@@ -307,17 +307,145 @@ struct
 
       val () = section "Lexer faults are diagnostics"
       val () = checkProg "decimal escape out of range"
-                 ("val s = \"\\999\"", [], ["lex error: escape out of range"])
+                 ("val s = \"\\999\"", [], ["lex error: character code above 255"])
       val () = checkProg "decimal escape 256"
-                 ("val s = \"\\256\"", [], ["lex error: escape out of range"])
+                 ("val s = \"\\256\"", [], ["lex error: character code above 255"])
       val () = checkProg "decimal escape 255" ("val s = \"\\255\"", ["string"], [])
       val () = checkProg "control escape out of range"
-                 ("val s = \"\\^ \"", [], ["lex error: escape out of range"])
+                 ("val s = \"\\^ \"", [], ["lex error: bad control escape"])
       val () = checkString "typeOf returns NONE"
                  ("<none>", ty "\"\\999\"" handle e => "raised " ^ exnName e)
       val () = checkString "typeAt returns NONE"
                  ("<none>", typeAtStr ("val s = \"\\999\"", 0, 9)
                             handle e => "raised " ^ exnName e)
+
+      val () = section "Repeated names that may be constructors"
+      val abc = "structure S = struct datatype t = A | B end "
+      fun dups s = List.length (List.filter (String.isPrefix "duplicate" o #2)
+                                  (#diagnostics (Elab.elaborate s)))
+      val () = checkInt "after open, in a tuple" (0, dups (abc ^ "open S fun f (A, A) = 1 | f _ = 2"))
+      val () = checkInt "after open, curried" (0, dups (abc ^ "open S fun f A A = 1 | f _ _ = 2"))
+      val () = checkInt "after open, val" (0, dups (abc ^ "open S val (A, A) = (A, A)"))
+      val () = checkInt "after open, fn" (0, dups (abc ^ "open S val g = fn [A, A] => 1 | _ => 2"))
+      val () = checkInt "open in let"
+                 (0, dups (abc ^ "fun f x = let open S in case x of (A, A) => 1 | _ => 2 end"))
+      val () = checkInt "open in local"
+                 (0, dups (abc ^ "local open S in fun f A A = 1 | f _ _ = 2 end"))
+      val () = checkInt "a qualified name" (0, dups (abc ^ "fun f (S.A, S.A) = 1 | f _ = 2"))
+      val () = checkInt "the let ends the open"
+                 (1, dups (abc ^ "val a = let open S in 1 end fun f (x, x) = 1"))
+      val () = checkInt "no open" (1, dups (abc ^ "fun f (x, x) = 1"))
+
+      val () = section "Annotation type variables are rigid"
+      val () = checkProg "a parameter 'a is not an int"
+                 ("fun f (x : 'a) = x + 1", ["'a -> int"], ["type variable 'a cannot be int"])
+      val () = checkProg "nor is a result 'a"
+                 ("fun f x : 'a = x + 1", ["int -> int"], ["type variable 'a cannot be int"])
+      val () = checkProg "a val binding too"
+                 ("val g = fn (y : 'a) => y + 1", ["'a -> int"], ["type variable 'a cannot be int"])
+      val () = checkProg "two variables stay apart"
+                 ("fun f (x : 'a) (y : 'b) = [x, y]",
+                  ["'a -> 'b -> 'a list"], ["type variable 'a cannot be 'b"])
+      val () = checkProg "a variable with a list of itself"
+                 ("fun f (x : 'a) = [x, [x]]",
+                  ["'a -> 'a list"], ["type variable 'a cannot be 'a list"])
+      val () = checkTy "in an expression" ("(fn x => x + 1) : 'a -> 'a", "<none>")
+      val () = checkTy "a general function has a general annotation"
+                 ("(fn x => x) : 'a -> 'a", "'a -> 'a")
+      val () = checkProg "general where declared, any type where used"
+                 ("fun f (x : 'a) : 'a list = [x] val p = (f 1, f true)",
+                  ["'a -> 'a list", "int list * bool list"], [])
+      val () = checkProg "val rec with a general annotation"
+                 ("val rec f : 'a -> 'a = fn x => x val p = (f 1, f true)",
+                  ["'a -> 'a", "int * bool"], [])
+      val () = checkProg "explicit binders"
+                 ("fun 'a f (x : 'a) = let val 'b g = fn (y : 'b) => (x, y) in (g 1, g true) end",
+                  ["'a -> ('a * int) * ('a * bool)"], [])
+      val () = checkProg "explicit binder of a val"
+                 ("val 'a f = fn (x : 'a) => x + 1", ["'a -> int"], ["type variable 'a cannot be int"])
+      val () = checkProg "explicit binder already in scope"
+                 ("fun 'a f (x : 'a) = let val 'a g = fn (y : 'a) => y in x end",
+                  ["'a -> 'a"], ["type variable 'a is already bound"])
+      val () = checkProg "a variable belongs to the outermost declaration using it"
+                 ("fun f z = let val g = fn (y : 'a) => y in (g 1, (z : 'a)) end",
+                  ["'a -> 'a * 'a"], ["type variable 'a cannot be int"])
+      val () = checkProg "but not to one that only contains the user"
+                 ("fun f z = let val g = fn (y : 'a) => y in (g 1, g true) end",
+                  ["'a -> int * bool"], [])
+      val () = checkProg "tied to an enclosing parameter"
+                 ("fun f x = let fun g (y : 'a) = x = y in g end",
+                  ["'a -> 'a -> bool"], ["type variable 'a cannot be generalised here"])
+      val () = checkProg "exception over an enclosing variable"
+                 ("fun f (x : 'a) = let exception E of 'a in raise E x end", ["'a -> 'b"], [])
+      val () = checkProg "exception over no variable in scope"
+                 ("exception E of 'a", [], ["unbound type variable 'a"])
+
+      val () = section "Syntactic restrictions"
+      val () = checkTy "variable twice in a tuple pattern" ("fn (x, x) => x", "<none>")
+      val () = checkTy "variable twice through as" ("fn x as x => x", "<none>")
+      val () = checkTy "variable twice in a case arm" ("case (1, 2) of (x, x) => x", "<none>")
+      val () = checkTy "variable twice in a handler"
+                 ("let exception P of int * int in 1 handle P (x, x) => x end", "<none>")
+      val () = checkTy "wildcards may repeat" ("fn (_, _) => 1", "'a * 'b -> int")
+      val () = checkTy "constructors may repeat" ("fn (NONE, NONE) => 1", "'a option * 'b option -> int")
+      val () = checkProg "variable twice in curried arguments"
+                 ("fun f x x = x", ["'a -> 'b -> 'a"], ["duplicate variable in pattern: x"])
+      val () = checkProg "same variable in two clauses"
+                 ("fun f 0 x = x | f _ x = x", ["int -> 'a -> 'a"], [])
+      val () = checkProg "three times is one diagnostic"
+                 ("fun f x x x = x", ["'a -> 'b -> 'c -> 'a"], ["duplicate variable in pattern: x"])
+      val () = checkTy "label twice in a record" ("{a=1, a=true}", "<none>")
+      val () = checkTy "label twice in a record pattern" ("fn {a=x, a=y} => x", "<none>")
+      val () = checkTy "label twice in a record type" ("fn (x : {a:int, a:bool}) => x", "<none>")
+      val () = checkTy "real literal in a pattern" ("fn 1.5 => 1 | _ => 2", "<none>")
+      val () = checkTy "label 0" ("{0=1}", "<none>")
+      val () = checkTy "label with a leading zero" ("{01=1}", "<none>")
+      val () = checkTy "negative label" ("{~1=1}", "<none>")
+      val () = checkTy "selector 0" ("#0", "<none>")
+      val () = checkTy "label 0 in a pattern" ("fn {0=x} => x", "<none>")
+      val () = checkTy "label 0 in a type" ("fn (x : {0:int}) => x", "<none>")
+      val () = checkTy "label 10" ("#10", "{10:'a, ...} -> 'a")
+      val () = checkProg "val ... and"
+                 ("val x = 1 and x = true", ["int", "bool"], ["duplicate binding: x"])
+      val () = checkProg "val rec ... and"
+                 ("val rec f = fn 0 => 1 and f = fn 0 => 2", ["int -> int", "int -> int"],
+                  ["duplicate binding: f"])
+      val () = checkProg "fun ... and"
+                 ("fun f 0 = 1 and f 0 = 2", ["int -> int", "int -> int"], ["duplicate binding: f"])
+      val () = checkProg "fun and its argument may share a name" ("fun f f = f", ["'a -> 'a"], [])
+      val () = checkProg "type ... and"
+                 ("type t = int and t = bool", [], ["duplicate type: t"])
+      val () = checkProg "datatype ... and"
+                 ("datatype t = A and t = B", [], ["duplicate type: t"])
+      val () = checkProg "datatype withtype"
+                 ("datatype t = A withtype t = int", [], ["duplicate type: t"])
+      val () = checkProg "constructor twice in one datatype"
+                 ("datatype t = A | A", [], ["duplicate constructor: A"])
+      val () = checkProg "constructor in two joined datatypes"
+                 ("datatype t = A and u = A", [], ["duplicate constructor: A"])
+      val () = checkProg "exception ... and"
+                 ("exception E and E", [], ["duplicate exception: E"])
+      val () = checkProg "type parameter twice"
+                 ("type ('a, 'a) t = 'a", [], ["duplicate type variable: 'a"])
+      val () = checkProg "separate declarations may reuse a name"
+                 ("val x = 1 val x = true type t = int type t = bool", ["int", "bool"], [])
+
+      val () = section "Printing nested record tails"
+      fun nested t = Elab.tyToString
+                       (Elab.TRecord ([("a", Elab.TVar 5)],
+                                      SOME (Elab.TRecord ([("b", t)], NONE))))
+      val () = checkString "a variable only in the tail" ("{a:'a, b:'b}", nested (Elab.TVar 7))
+      val () = checkString "the same variable in the tail" ("{a:'a, b:'a}", nested (Elab.TVar 5))
+
+      val () = section "Type-at-position in long spans"
+      (* a line difference of 2200 used to overflow 32 bits *)
+      val long = "val t = [\n" ^ String.concat (List.tabulate (2200, fn _ => "1,\n")) ^ "1]"
+      val () = checkString "element of a list over 2200 lines"
+                 ("int", typeAtStr (long, 1, 0) handle e => "raised " ^ exnName e)
+      val () = checkString "the list itself"
+                 ("int list", typeAtStr (long, 1, 1) handle e => "raised " ^ exnName e)
+      val () = checkString "inner expression ending on the same line"
+                 ("int", typeAtStr ("val t = (true,\n  7)", 1, 2))
 
       (* These used to run forever, so they come last. *)
       val () = section "Termination"

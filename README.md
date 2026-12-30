@@ -114,8 +114,11 @@ constructor and infix-constructor patterns, `as`, and typed patterns.
 Declarations: `val`, `val rec`, `fun` (multiple clauses, mutual recursion,
 return-type annotations), `datatype` (constructors enter scope), `type`
 synonyms (expanded on use), `exception`, `local`. Let-polymorphism /
-generalisation at `let` and top level; principal types; diagnostics with spans;
-type-at-position.
+generalisation at `let` and top level; annotation type variables that stay
+general (`fun f (x : 'a) = x + 1` is an error), scoped as in the Definition,
+section 4.6; the syntactic restrictions on repeated variables, labels and
+declared names, real literals in patterns and numeric labels; principal types;
+diagnostics with spans; type-at-position.
 
 **Simplifications (documented).** Overloaded numeric/comparison operators
 default to `int` (as the basis does for unresolved literals). Equality is given
@@ -125,7 +128,8 @@ apply to records, not tuples. The value restriction is not enforced (there are
 no mutable/`ref` types in the universe, so generalisation stays sound).
 
 **Deferred.** Modules (`structure`/`signature`/`functor` are parsed but not
-elaborated), `open`, and real arithmetic in the elaborator itself (CI variant A).
+elaborated), `open` (after it, repeated variables in patterns are not reported,
+as they may be constructors), and real arithmetic in the elaborator itself (CI variant A).
 
 ## Build & test
 
@@ -168,14 +172,14 @@ examples/
   demo.sml       inference + program elaboration walkthrough
 test/
   harness.sml    shared assertion harness
-  test.sml       168 golden principal-type / diagnostic / position checks
+  test.sml       261 golden principal-type / diagnostic / position checks
   entry.sml / main.sml
 tools/polybuild  Poly/ML build wrapper
 ```
 
 ## Tests
 
-168 deterministic checks: golden principal-type vectors for identity/combinators,
+261 deterministic checks: golden principal-type vectors for identity/combinators,
 literals, tuples/lists/options, records and `#lab` selectors (closed, open and
 flexible, plus numeric-label ordering that stays overflow-proof past the 32-bit
 range), let-polymorphism, operators, conditionals/`case`/`fn`/`raise`/
